@@ -29,6 +29,8 @@ Each ADR follows this structure:
 | [003](003-system-prompt-design.md) | System Prompt Design - General Principles Over Specific Rules | Accepted | 2026-01-21 |
 | [004](004-web-search-api-selection.md) | Web Search API Selection Based on Academic Research | Accepted | 2026-01-21 |
 | [005](005-filesystem-mcp-selection.md) | Filesystem MCP Selection | Accepted | 2026-01-21 |
+| [006](006-sub-agent-delegation-pattern.md) | Sub-Agent Delegation Pattern | Accepted | 2026-01-21 |
+| [007](007-api-retry-exponential-backoff.md) | API Retry with Exponential Backoff | Accepted | 2026-01-21 |
 
 ## Guidelines
 

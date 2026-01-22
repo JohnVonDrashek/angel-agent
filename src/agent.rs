@@ -16,12 +16,18 @@ use serde_json::json;
 use std::env;
 use std::fs;
 use tiktoken_rs::cl100k_base;
+use tokio::time::{sleep, Duration};
 
 use crate::tools::execute_tool;
 use crate::mcp::McpManager;
 
 // Maximum tool output size before truncation (10KB industry standard)
 const MAX_TOOL_OUTPUT_BYTES: usize = 10_000;
+
+// Retry configuration for rate limiting (429 errors)
+const MAX_RETRIES: u32 = 5;
+const BASE_DELAY_MS: u64 = 1000; // Start with 1 second
+const MAX_DELAY_MS: u64 = 32000; // Cap at 32 seconds
 
 pub struct Agent {
     client: Client<OpenAIConfig>,
@@ -172,7 +178,80 @@ PRINCIPLES:
                     .build()
                     .unwrap(),
             },
+            ChatCompletionTool {
+                r#type: ChatCompletionToolType::Function,
+                function: FunctionObjectArgs::default()
+                    .name("spawn_subagent")
+                    .description("Delegate a complex task to a fresh sub-agent with its own context. Use this for: multi-step code changes, refactoring tasks, implementing new features, or any work requiring focused attention. The sub-agent has access to all your MCP tools (filesystem, search, etc.) and will work autonomously to complete the task.")
+                    .parameters(json!({
+                        "type": "object",
+                        "properties": {
+                            "task_description": {
+                                "type": "string",
+                                "description": "Clear, detailed description of what the sub-agent should accomplish. Include context, requirements, and success criteria."
+                            },
+                            "context": {
+                                "type": "string",
+                                "description": "Optional additional context like relevant file paths, design decisions, or constraints"
+                            }
+                        },
+                        "required": ["task_description"]
+                    }))
+                    .build()
+                    .unwrap(),
+            },
         ]
+    }
+
+    /// Create a streaming chat completion with exponential backoff retry on rate limits
+    async fn create_stream_with_retry(&self) -> Result<impl futures::Stream<Item = Result<async_openai::types::CreateChatCompletionStreamResponse, async_openai::error::OpenAIError>>> {
+        let mut retry_count = 0;
+        
+        loop {
+            let request = CreateChatCompletionRequestArgs::default()
+                .model(&self.model)
+                .messages(self.messages.clone())
+                .tools(self.tools.clone())
+                .stream(true)
+                .build()?;
+
+            match self.client.chat().create_stream(request).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    // Check if this is a rate limit error (429)
+                    let is_rate_limit = e.to_string().contains("429") || 
+                                       e.to_string().contains("Too Many Requests");
+                    
+                    if is_rate_limit && retry_count < MAX_RETRIES {
+                        // Calculate exponential backoff delay: 1s, 2s, 4s, 8s, 16s, 32s (capped)
+                        let delay = std::cmp::min(
+                            BASE_DELAY_MS * 2_u64.pow(retry_count),
+                            MAX_DELAY_MS
+                        );
+                        
+                        println!("\n{} Rate limit hit (429). Retrying in {}s... ({}/{})",
+                            "⚠".yellow(),
+                            delay / 1000,
+                            retry_count + 1,
+                            MAX_RETRIES
+                        );
+                        
+                        sleep(Duration::from_millis(delay)).await;
+                        retry_count += 1;
+                    } else {
+                        // Not a rate limit error, or max retries exceeded
+                        if retry_count >= MAX_RETRIES {
+                            return Err(anyhow::anyhow!(
+                                "Max retries ({}) exceeded after rate limiting. Error: {}", 
+                                MAX_RETRIES, 
+                                e
+                            ));
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
     }
 
     pub async fn chat(&mut self, user_message: &str) -> Result<()> {
@@ -184,15 +263,8 @@ PRINCIPLES:
         self.messages.push(message);
 
         loop {
-            // Create chat completion request with streaming
-            let request = CreateChatCompletionRequestArgs::default()
-                .model(&self.model)
-                .messages(self.messages.clone())
-                .tools(self.tools.clone())
-                .stream(true)
-                .build()?;
-
-            let mut stream = self.client.chat().create_stream(request).await?;
+            // Create chat completion request with streaming (with retry logic)
+            let mut stream = self.create_stream_with_retry().await?;
 
             let mut assistant_message = String::new();
             let mut tool_calls = Vec::new();
