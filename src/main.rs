@@ -1,0 +1,172 @@
+mod agent;
+mod tools;
+mod mcp;
+
+use agent::Agent;
+use anyhow::Result;
+use colored::Colorize;
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::validate::Validator;
+use rustyline::{Context, Editor, Helper};
+
+// Custom completer for slash commands
+#[derive(Default)]
+struct CommandCompleter;
+
+impl Completer for CommandCompleter {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let commands = vec![
+            "/tokens",
+            "/context",
+            "/tools",
+            "/clear",
+            "/save",
+            "/help",
+        ];
+
+        let mut candidates = Vec::new();
+        let line_lower = line[..pos].to_lowercase();
+
+        if line_lower.starts_with('/') {
+            for cmd in commands {
+                if cmd.starts_with(&line_lower) {
+                    candidates.push(Pair {
+                        display: cmd.to_string(),
+                        replacement: cmd.to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok((0, candidates))
+    }
+}
+
+impl Hinter for CommandCompleter {
+    type Hint = String;
+
+    fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        let commands = vec!["/tokens", "/context", "/tools", "/clear", "/save", "/help"];
+        let line_lower = line[..pos].to_lowercase();
+
+        if line_lower.starts_with('/') {
+            for cmd in commands {
+                if cmd.starts_with(&line_lower) && cmd.len() > pos {
+                    return Some(cmd[pos..].to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Highlighter for CommandCompleter {}
+impl Validator for CommandCompleter {}
+impl Helper for CommandCompleter {}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    println!("{}", "🪽 Angel Agent".bright_magenta().bold());
+    println!("{}", "Type 'exit' or 'quit' to end the conversation".bright_black());
+    println!("{}\n", "Commands: /tokens, /tools, /save, /clear, /help".bright_black());
+
+    let mut agent = Agent::new().await?;
+    let mut rl = Editor::new()?;
+    rl.set_helper(Some(CommandCompleter::default()));
+
+    loop {
+        // Read input with autocomplete
+        let readline = rl.readline(&format!("{}", "You: ".bright_green().bold()));
+
+        let input = match readline {
+            Ok(line) => {
+                rl.add_history_entry(&line)?;
+                line.trim().to_string()
+            }
+            Err(ReadlineError::Interrupted) => {
+                // Ctrl+C
+                continue;
+            }
+            Err(ReadlineError::Eof) => {
+                // Ctrl+D
+                println!("{}", "Goodbye! 👋".bright_magenta());
+                break;
+            }
+            Err(err) => {
+                eprintln!("{} {}", "Error:".bright_red().bold(), err);
+                break;
+            }
+        };
+
+        // Check for empty input
+        if input.is_empty() {
+            continue;
+        }
+
+        // Handle special commands
+        match input.as_str() {
+            "exit" | "quit" => {
+                println!("{}", "Goodbye! 👋".bright_magenta());
+                break;
+            }
+            "/tokens" | "/context" => {
+                if let Err(e) = agent.show_context_info() {
+                    eprintln!("{} {}", "Error:".bright_red().bold(), e);
+                }
+                continue;
+            }
+            "/tools" => {
+                agent.list_tools();
+                continue;
+            }
+            "/clear" => {
+                if let Err(e) = agent.clear_context() {
+                    eprintln!("{} {}", "Error:".bright_red().bold(), e);
+                }
+                continue;
+            }
+            "/save" => {
+                if let Err(e) = agent.save_context() {
+                    eprintln!("{} {}", "Error:".bright_red().bold(), e);
+                }
+                continue;
+            }
+            "/help" => {
+                println!("\n{}", "Available Commands:".bright_cyan().bold());
+                println!("  {} - Show current context and token count", "/tokens".bright_yellow());
+                println!("  {} - List all available tools (built-in and MCP)", "/tools".bright_yellow());
+                println!("  {} - Save conversation to logs/conversation_<timestamp>.json", "/save".bright_yellow());
+                println!("  {} - Clear conversation history (reset context)", "/clear".bright_yellow());
+                println!("  {} - Show this help message", "/help".bright_yellow());
+                println!("  {} - Exit the program", "exit/quit".bright_yellow());
+                println!("\n{}", "Shortcuts:".bright_cyan().bold());
+                println!("  {} - Autocomplete slash commands", "Tab".bright_yellow());
+                println!("  {} - Previous/next command", "↑/↓".bright_yellow());
+                println!("  {} - Interrupt (cancel input)", "Ctrl+C".bright_yellow());
+                println!("  {} - Exit", "Ctrl+D".bright_yellow());
+                println!();
+                continue;
+            }
+            _ => {}
+        }
+
+        // Send to agent and get response
+        if let Err(e) = agent.chat(&input).await {
+            eprintln!("{} {}", "Error:".bright_red().bold(), e);
+        }
+
+        println!(); // Extra newline for readability
+    }
+
+    Ok(())
+}

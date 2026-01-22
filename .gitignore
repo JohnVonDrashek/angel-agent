@@ -1,0 +1,5 @@
+/target
+.env
+.angel_history/
+logs/
+mcp.json
