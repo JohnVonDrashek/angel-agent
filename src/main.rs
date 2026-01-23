@@ -1,6 +1,7 @@
 mod agent;
 mod tools;
 mod mcp;
+mod settings;
 
 use agent::Agent;
 use anyhow::Result;
@@ -11,6 +12,44 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
+use rustyline::{Cmd, EventContext, KeyCode, KeyEvent, Modifiers};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+// Double-escape handler for clearing input
+struct DoubleEscapeHandler {
+    last_escape: Arc<Mutex<Option<Instant>>>,
+}
+
+impl DoubleEscapeHandler {
+    fn new(last_escape: Arc<Mutex<Option<Instant>>>) -> Self {
+        Self { last_escape }
+    }
+}
+
+impl rustyline::ConditionalEventHandler for DoubleEscapeHandler {
+    fn handle(&self, _evt: &rustyline::Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        let mut last_time = self.last_escape.lock().unwrap();
+        let now = Instant::now();
+        
+        // Check if last Escape was within 500ms
+        let is_double_escape = if let Some(last) = *last_time {
+            now.duration_since(last).as_millis() < 500
+        } else {
+            false
+        };
+        
+        if is_double_escape {
+            // Double escape - clear the line
+            *last_time = None;
+            Some(Cmd::Kill(rustyline::Movement::WholeLine))
+        } else {
+            // Single escape - just record the time
+            *last_time = Some(now);
+            None // Let default Escape behavior happen
+        }
+    }
+}
 
 // Custom completer for slash commands
 #[derive(Default)]
@@ -80,10 +119,21 @@ async fn main() -> Result<()> {
     println!("{}", "🪽 Angel Agent".bright_magenta().bold());
     println!("{}", "Type 'exit' or 'quit' to end the conversation".bright_black());
     println!("{}\n", "Commands: /tokens, /tools, /preview, /save, /clear, /help".bright_black());
+    println!("{}", "Tip: Press Escape twice to clear input".bright_black());
+    println!();
 
     let mut agent = Agent::new().await?;
     let mut rl = Editor::new()?;
     rl.set_helper(Some(CommandCompleter::default()));
+    
+    // Track last Escape key press for double-escape detection
+    let last_escape_time = Arc::new(Mutex::new(None::<Instant>));
+    
+    // Bind Escape key to custom handler for double-escape clearing
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Esc, Modifiers::empty()),
+        rustyline::EventHandler::Conditional(Box::new(DoubleEscapeHandler::new(last_escape_time.clone()))),
+    );
 
     loop {
         // Read input with autocomplete
@@ -96,10 +146,6 @@ async fn main() -> Result<()> {
             }
             Err(ReadlineError::Interrupted) => {
                 // Ctrl+C
-                continue;
-            }
-            Err(ReadlineError::Eof) => {
-                // Ctrl+D
                 println!("{}", "Goodbye! 👋".bright_magenta());
                 break;
             }
@@ -160,6 +206,7 @@ async fn main() -> Result<()> {
                 println!("\n{}", "Shortcuts:".bright_cyan().bold());
                 println!("  {} - Autocomplete slash commands", "Tab".bright_yellow());
                 println!("  {} - Previous/next command", "↑/↓".bright_yellow());
+                println!("  {} - Clear current input (press twice within 0.5s)", "Esc Esc".bright_yellow());
                 println!("  {} - Interrupt (cancel input)", "Ctrl+C".bright_yellow());
                 println!("  {} - Exit", "Ctrl+D".bright_yellow());
                 println!();

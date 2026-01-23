@@ -20,6 +20,7 @@ use tokio::time::{sleep, Duration};
 
 use crate::tools::execute_tool;
 use crate::mcp::McpManager;
+use crate::settings::Settings;
 
 // Maximum tool output size before truncation (10KB industry standard)
 const MAX_TOOL_OUTPUT_BYTES: usize = 10_000;
@@ -99,26 +100,37 @@ impl Agent {
         let config = OpenAIConfig::new().with_api_key(api_key);
         let client = Client::with_config(config);
 
+        // Load settings
+        let settings = Settings::load()?;
+
         // Get current working directory for environment context
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
-        // System message with environment context
-        let system_content = format!(
+        // Build system message with optional README content
+        let mut system_content = format!(
             "You are a helpful AI assistant with access to tools and commands.
 
 ENVIRONMENT CONTEXT:
 - Current working directory: {}
-- OS: {}
-
-PRINCIPLES:
-- Be proactive: use available tools to gather information instead of asking the user
-- Choose the most appropriate tool for each task based on tool descriptions
-- Be concise but thorough",
+- OS: {}",
             cwd,
             std::env::consts::OS
         );
+
+        // Include README.md if enabled in settings
+        if settings.include_readme_in_context {
+            if let Some(readme_content) = Settings::read_readme() {
+                system_content.push_str("\n\nPROJECT CONTEXT (from README.md):\n");
+                system_content.push_str(&readme_content);
+            }
+        }
+
+        system_content.push_str("\n\nPRINCIPLES:\n");
+        system_content.push_str("- Be proactive: use available tools to gather information instead of asking the user\n");
+        system_content.push_str("- Choose the most appropriate tool for each task based on tool descriptions\n");
+        system_content.push_str("- Be concise but thorough");
 
         let system_message = ChatCompletionRequestSystemMessageArgs::default()
             .content(system_content)

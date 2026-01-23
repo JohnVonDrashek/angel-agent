@@ -34,6 +34,32 @@ A lightweight CLI AI agent built from scratch in Rust with OpenAI integration.
    cargo run
    ```
 
+## Settings
+
+Angel Agent supports optional settings to customize behavior. Create a `settings.json` file in the project root:
+
+```bash
+cp settings.json.example settings.json
+# Edit settings.json as needed
+```
+
+**Available Settings:**
+
+- `include_readme_in_context` (boolean, default: `false`) - Include README.md content in the initial system message, giving the agent full project context from the start
+
+**Example `settings.json`:**
+```json
+{
+  "include_readme_in_context": true
+}
+```
+
+**Benefits of including README:**
+- Agent understands project structure, setup instructions, and features without needing to read files
+- Reduces need for "what is this project?" questions
+- Provides context for better tool selection and code suggestions
+- Costs additional tokens (~8KB for typical README) on every conversation start
+
 ## Usage
 
 Just type your message and press Enter. The agent can:
@@ -67,8 +93,9 @@ The agent can also load additional tools from MCP (Model Context Protocol) serve
 
 ### Commands
 
-- `/tokens` - Show current conversation context and token count
+- `/tokens` - Show current conversation context and token count (includes tool definitions)
 - `/tools` - List all available tools (built-in and MCP)
+- `/preview` - Preview exactly what will be sent to LLM on next request
 - `/save` - Save conversation to `logs/conversation_<timestamp>.json`
 - `/clear` - Clear conversation history (reset context)
 - `/help` - Show available commands
@@ -117,6 +144,7 @@ The agent automatically truncates tool outputs larger than **10KB** to reduce to
 
 - **Tab** - Autocomplete slash commands (type `/` then Tab)
 - **↑/↓** - Navigate command history
+- **Esc Esc** - Clear current input (press twice within 0.5s)
 - **Ctrl+C** - Cancel current input
 - **Ctrl+D** - Exit the program
 
