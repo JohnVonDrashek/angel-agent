@@ -211,6 +211,57 @@ Rationale: Only rate limits benefit from waiting and retrying. Other errors won'
 - **Benefit:** Fast-fail on non-transient errors
 - **Cost:** May miss other retryable errors (e.g., 503 Service Unavailable)
 
+## Critical Fix: Mid-Stream Error Handling
+
+**Initial Implementation Bug:**
+
+The initial implementation only wrapped **stream creation** in retry logic:
+
+```rust
+// BUG: Only retries stream creation, not processing
+async fn create_stream_with_retry() -> Result<Stream> {
+    // Retry loop here
+    self.client.chat().create_stream(request).await // <-- Only this is retried
+}
+
+pub async fn chat() {
+    let stream = create_stream_with_retry().await?;
+    while let Some(result) = stream.next().await {
+        let response = result?; // <-- 429 here NOT retried!
+    }
+}
+```
+
+**Problem:** OpenAI can return 429 errors **mid-stream** (after stream creation succeeds but during token generation). These weren't caught by retry logic, causing immediate failures.
+
+**Fix:** Wrap the **entire request** (creation + processing) in retry logic:
+
+```rust
+async fn execute_chat_request_with_retry() -> Result<(String, Vec<ToolCalls>)> {
+    loop {
+        let stream = self.client.chat().create_stream(request).await?;
+        
+        // Process stream with error handling
+        match process_stream(stream).await {
+            Ok(result) => return Ok(result),
+            Err(e) if is_rate_limit(e) => {
+                // Retry ENTIRE request (creation + processing)
+                sleep(backoff_delay).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+```
+
+**Impact:** Now catches 429 errors at **any point** during the request:
+- ✅ Stream creation fails with 429 → Retry
+- ✅ Mid-stream 429 during token generation → Retry
+- ✅ Sub-agents hitting rate limits → Retry
+
+This was critical for sub-agent delegation, where nested API calls frequently hit rate limits.
+
 ## Implementation Details
 
 ### File Changes
@@ -231,10 +282,11 @@ use tokio::time::{sleep, Duration};
 
 **Added method:**
 ```rust
-async fn create_stream_with_retry(&self) -> Result<Stream> {
-    // Retry loop with exponential backoff
-    // Detects 429 errors via string matching
-    // Prints user-friendly progress messages
+async fn execute_chat_request_with_retry(&mut self) -> Result<(String, Vec<ToolCalls>)> {
+    // Retry loop wrapping ENTIRE request (creation + processing)
+    // Catches 429 errors at any point during request
+    // Returns (assistant_message, tool_calls) tuple
+    // Prints user-friendly progress messages during retries
 }
 ```
 
@@ -242,9 +294,13 @@ async fn create_stream_with_retry(&self) -> Result<Stream> {
 ```rust
 // Before:
 let mut stream = self.client.chat().create_stream(request).await?;
+while let Some(result) = stream.next().await {
+    // Process stream (no retry here - BUG!)
+}
 
 // After:
-let mut stream = self.create_stream_with_retry().await?;
+let (assistant_message, tool_calls) = self.execute_chat_request_with_retry().await?;
+// Entire request retried on 429, whether during creation or streaming
 ```
 
 ### Error Detection

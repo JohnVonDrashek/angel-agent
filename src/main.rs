@@ -29,6 +29,7 @@ impl Completer for CommandCompleter {
             "/tokens",
             "/context",
             "/tools",
+            "/preview",
             "/clear",
             "/save",
             "/help",
@@ -56,7 +57,7 @@ impl Hinter for CommandCompleter {
     type Hint = String;
 
     fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<String> {
-        let commands = vec!["/tokens", "/context", "/tools", "/clear", "/save", "/help"];
+        let commands = vec!["/tokens", "/context", "/tools", "/preview", "/clear", "/save", "/help"];
         let line_lower = line[..pos].to_lowercase();
 
         if line_lower.starts_with('/') {
@@ -78,7 +79,7 @@ impl Helper for CommandCompleter {}
 async fn main() -> Result<()> {
     println!("{}", "🪽 Angel Agent".bright_magenta().bold());
     println!("{}", "Type 'exit' or 'quit' to end the conversation".bright_black());
-    println!("{}\n", "Commands: /tokens, /tools, /save, /clear, /help".bright_black());
+    println!("{}\n", "Commands: /tokens, /tools, /preview, /save, /clear, /help".bright_black());
 
     let mut agent = Agent::new().await?;
     let mut rl = Editor::new()?;
@@ -129,6 +130,12 @@ async fn main() -> Result<()> {
                 agent.list_tools();
                 continue;
             }
+            "/preview" => {
+                if let Err(e) = agent.preview_next_request() {
+                    eprintln!("{} {}", "Error:".bright_red().bold(), e);
+                }
+                continue;
+            }
             "/clear" => {
                 if let Err(e) = agent.clear_context() {
                     eprintln!("{} {}", "Error:".bright_red().bold(), e);
@@ -145,6 +152,7 @@ async fn main() -> Result<()> {
                 println!("\n{}", "Available Commands:".bright_cyan().bold());
                 println!("  {} - Show current context and token count", "/tokens".bright_yellow());
                 println!("  {} - List all available tools (built-in and MCP)", "/tools".bright_yellow());
+                println!("  {} - Preview what will be sent to LLM on next request", "/preview".bright_yellow());
                 println!("  {} - Save conversation to logs/conversation_<timestamp>.json", "/save".bright_yellow());
                 println!("  {} - Clear conversation history (reset context)", "/clear".bright_yellow());
                 println!("  {} - Show this help message", "/help".bright_yellow());

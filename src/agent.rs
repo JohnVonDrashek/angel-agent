@@ -203,8 +203,9 @@ PRINCIPLES:
         ]
     }
 
-    /// Create a streaming chat completion with exponential backoff retry on rate limits
-    async fn create_stream_with_retry(&self) -> Result<impl futures::Stream<Item = Result<async_openai::types::CreateChatCompletionStreamResponse, async_openai::error::OpenAIError>>> {
+    /// Execute a complete chat request with exponential backoff retry on rate limits
+    /// Returns (assistant_message, tool_calls) tuple
+    async fn execute_chat_request_with_retry(&mut self) -> Result<(String, Vec<(String, String, String)>)> {
         let mut retry_count = 0;
         
         loop {
@@ -216,14 +217,105 @@ PRINCIPLES:
                 .build()?;
 
             match self.client.chat().create_stream(request).await {
-                Ok(stream) => return Ok(stream),
+                Ok(mut stream) => {
+                    // Stream created successfully, now process it
+                    let mut assistant_message = String::new();
+                    let mut tool_calls = Vec::new();
+                    let mut current_tool_call: Option<(String, String, String)> = None;
+
+                    print!("{}", "Assistant: ".bright_cyan().bold());
+
+                    // Process stream with error handling
+                    let stream_result: Result<()> = async {
+                        while let Some(result) = stream.next().await {
+                            let response = result.map_err(|e| anyhow::anyhow!("Stream error: {}", e))?;
+
+                            if let Some(choice) = response.choices.first() {
+                                // Handle content (text response)
+                                if let Some(content) = &choice.delta.content {
+                                    print!("{}", content);
+                                    assistant_message.push_str(content);
+                                }
+
+                                // Handle tool calls
+                                if let Some(calls) = &choice.delta.tool_calls {
+                                    for call in calls {
+                                        if let Some(id) = &call.id {
+                                            if let Some((prev_id, prev_name, prev_args)) = current_tool_call.take() {
+                                                tool_calls.push((prev_id, prev_name, prev_args));
+                                            }
+                                            current_tool_call = Some((
+                                                id.clone(),
+                                                call.function.as_ref().and_then(|f| f.name.clone()).unwrap_or_default(),
+                                                String::new(),
+                                            ));
+                                        }
+
+                                        if let Some(function) = &call.function {
+                                            if let Some(args) = &function.arguments {
+                                                if let Some((_, _, ref mut current_args)) = current_tool_call {
+                                                    current_args.push_str(args);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }.await;
+
+                    // Check if stream processing failed
+                    match stream_result {
+                        Ok(_) => {
+                            // Stream completed successfully
+                            if let Some((id, name, args)) = current_tool_call {
+                                tool_calls.push((id, name, args));
+                            }
+                            println!(); // Newline after streaming
+                            return Ok((assistant_message, tool_calls));
+                        }
+                        Err(e) => {
+                            // Stream failed - check if it's a rate limit error
+                            let is_rate_limit = e.to_string().contains("429") || 
+                                               e.to_string().contains("Too Many Requests");
+                            
+                            if is_rate_limit && retry_count < MAX_RETRIES {
+                                let delay = std::cmp::min(
+                                    BASE_DELAY_MS * 2_u64.pow(retry_count),
+                                    MAX_DELAY_MS
+                                );
+                                
+                                println!("\n{} Rate limit hit (429). Retrying in {}s... ({}/{})",
+                                    "⚠".yellow(),
+                                    delay / 1000,
+                                    retry_count + 1,
+                                    MAX_RETRIES
+                                );
+                                
+                                sleep(Duration::from_millis(delay)).await;
+                                retry_count += 1;
+                                continue; // Retry entire request
+                            } else {
+                                // Not retryable or max retries exceeded
+                                if retry_count >= MAX_RETRIES {
+                                    return Err(anyhow::anyhow!(
+                                        "Max retries ({}) exceeded after rate limiting. Error: {}", 
+                                        MAX_RETRIES, 
+                                        e
+                                    ));
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
-                    // Check if this is a rate limit error (429)
+                    // Stream creation failed - check if rate limit
                     let is_rate_limit = e.to_string().contains("429") || 
                                        e.to_string().contains("Too Many Requests");
                     
                     if is_rate_limit && retry_count < MAX_RETRIES {
-                        // Calculate exponential backoff delay: 1s, 2s, 4s, 8s, 16s, 32s (capped)
                         let delay = std::cmp::min(
                             BASE_DELAY_MS * 2_u64.pow(retry_count),
                             MAX_DELAY_MS
@@ -239,7 +331,6 @@ PRINCIPLES:
                         sleep(Duration::from_millis(delay)).await;
                         retry_count += 1;
                     } else {
-                        // Not a rate limit error, or max retries exceeded
                         if retry_count >= MAX_RETRIES {
                             return Err(anyhow::anyhow!(
                                 "Max retries ({}) exceeded after rate limiting. Error: {}", 
@@ -263,59 +354,8 @@ PRINCIPLES:
         self.messages.push(message);
 
         loop {
-            // Create chat completion request with streaming (with retry logic)
-            let mut stream = self.create_stream_with_retry().await?;
-
-            let mut assistant_message = String::new();
-            let mut tool_calls = Vec::new();
-            let mut current_tool_call: Option<(String, String, String)> = None; // (id, name, args)
-
-            print!("{}", "Assistant: ".bright_cyan().bold());
-
-            // Process stream
-            while let Some(result) = stream.next().await {
-                let response = result?;
-
-                if let Some(choice) = response.choices.first() {
-                    // Handle content (text response)
-                    if let Some(content) = &choice.delta.content {
-                        print!("{}", content);
-                        assistant_message.push_str(content);
-                    }
-
-                    // Handle tool calls
-                    if let Some(calls) = &choice.delta.tool_calls {
-                        for call in calls {
-                            if let Some(id) = &call.id {
-                                // New tool call
-                                if let Some((prev_id, prev_name, prev_args)) = current_tool_call.take() {
-                                    tool_calls.push((prev_id, prev_name, prev_args));
-                                }
-                                current_tool_call = Some((
-                                    id.clone(),
-                                    call.function.as_ref().and_then(|f| f.name.clone()).unwrap_or_default(),
-                                    String::new(),
-                                ));
-                            }
-
-                            if let Some(function) = &call.function {
-                                if let Some(args) = &function.arguments {
-                                    if let Some((_, _, ref mut current_args)) = current_tool_call {
-                                        current_args.push_str(args);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Push any remaining tool call
-            if let Some((id, name, args)) = current_tool_call {
-                tool_calls.push((id, name, args));
-            }
-
-            println!(); // Newline after streaming
+            // Execute chat request with retry logic (covers both creation and streaming errors)
+            let (assistant_message, tool_calls) = self.execute_chat_request_with_retry().await?;
 
             // If we have tool calls, execute them
             if !tool_calls.is_empty() {
@@ -450,11 +490,21 @@ PRINCIPLES:
             );
         }
 
+        // Calculate tokens for tools (sent with every request!)
+        let tools_json = serde_json::to_string(&self.tools)?;
+        let tools_tokens = bpe.encode_with_special_tokens(&tools_json);
+        total_tokens += tools_tokens.len();
+
         println!("{}", "─".repeat(50).bright_black());
-        println!("{} {} messages, {} tokens",
+        println!("{} {} messages + {} tools = {} tokens",
             "Total:".bright_cyan().bold(),
             self.messages.len().to_string().bright_white(),
+            self.tools.len().to_string().bright_white(),
             total_tokens.to_string().bright_green().bold()
+        );
+        println!("  {} ~{} tokens from tool definitions",
+            "↳".bright_black(),
+            tools_tokens.len().to_string().bright_yellow()
         );
         println!("{} {}",
             "Model:".bright_cyan().bold(),
@@ -540,6 +590,118 @@ PRINCIPLES:
             self.tools.len().to_string().bright_white(),
             if self.tools.len() == 1 { "" } else { "s" }
         );
+    }
+
+    pub fn preview_next_request(&self) -> Result<()> {
+        let bpe = cl100k_base()?;
+        
+        println!("\n{}", "📋 Next LLM Request Preview".bright_cyan().bold());
+        println!("{}", "─".repeat(80).bright_black());
+        
+        // Calculate tokens for current messages
+        let mut total_tokens = 0;
+        for msg in &self.messages {
+            let msg_json = serde_json::to_string(&msg)?;
+            let tokens = bpe.encode_with_special_tokens(&msg_json);
+            total_tokens += tokens.len();
+        }
+        
+        // Calculate tokens for tools
+        let tools_json = serde_json::to_string(&self.tools)?;
+        let tools_tokens = bpe.encode_with_special_tokens(&tools_json);
+        total_tokens += tools_tokens.len();
+        
+        println!("\n{}", "System Message:".bright_yellow().bold());
+        if let Some(msg) = self.messages.first() {
+            match msg {
+                async_openai::types::ChatCompletionRequestMessage::System(sys_msg) => {
+                    let content = &sys_msg.content;
+                    println!("{}", content.bright_black());
+                }
+                _ => println!("{}", "(No system message)".bright_black()),
+            }
+        }
+        
+        println!("\n{}", "Conversation History:".bright_yellow().bold());
+        for (i, msg) in self.messages.iter().skip(1).enumerate() {
+            let role = match msg {
+                async_openai::types::ChatCompletionRequestMessage::User(_) => "User",
+                async_openai::types::ChatCompletionRequestMessage::Assistant(_) => "Assistant",
+                async_openai::types::ChatCompletionRequestMessage::Tool(_) => "Tool",
+                _ => "Unknown",
+            };
+            
+            let msg_json = serde_json::to_string(&msg)?;
+            let tokens = bpe.encode_with_special_tokens(&msg_json);
+            
+            // Preview content (truncated)
+            let preview = match msg {
+                async_openai::types::ChatCompletionRequestMessage::User(user_msg) => {
+                    match &user_msg.content {
+                        async_openai::types::ChatCompletionRequestUserMessageContent::Text(text) => {
+                            text.chars().take(100).collect::<String>()
+                        }
+                        _ => "[complex content]".to_string(),
+                    }
+                }
+                async_openai::types::ChatCompletionRequestMessage::Assistant(asst_msg) => {
+                    asst_msg.content.as_ref()
+                        .and_then(|c| Some(c.chars().take(100).collect::<String>()))
+                        .unwrap_or_else(|| "[tool calls]".to_string())
+                }
+                async_openai::types::ChatCompletionRequestMessage::Tool(tool_msg) => {
+                    tool_msg.content.chars().take(100).collect::<String>()
+                }
+                _ => "(unknown)".to_string(),
+            };
+            
+            let preview_display = if preview.len() >= 100 {
+                format!("{}...", preview)
+            } else {
+                preview
+            };
+            
+            println!("  {} {} {} {}",
+                format!("{}.", i + 1).bright_black(),
+                format!("{:10}", role).bright_white(),
+                format!("~{} tokens", tokens.len()).bright_yellow(),
+                preview_display.bright_black()
+            );
+        }
+        
+        println!("\n{}", "Available Tools:".bright_yellow().bold());
+        println!("  {} tools ({} tokens for tool definitions)",
+            self.tools.len().to_string().bright_white(),
+            tools_tokens.len().to_string().bright_yellow()
+        );
+        for tool in &self.tools {
+            println!("    • {}", tool.function.name.bright_white());
+        }
+        
+        println!("\n{}", "─".repeat(80).bright_black());
+        println!("{} {} messages + {} tools = {} tokens",
+            "Total:".bright_cyan().bold(),
+            self.messages.len().to_string().bright_white(),
+            self.tools.len().to_string().bright_white(),
+            total_tokens.to_string().bright_green().bold()
+        );
+        println!("{} {}",
+            "Model:".bright_cyan().bold(),
+            self.model.bright_white()
+        );
+        
+        // Cost estimate
+        let input_cost = (total_tokens as f64 / 1_000_000.0) * 2.50;
+        println!("{} ${:.4} (input only)",
+            "Est. cost:".bright_cyan().bold(),
+            input_cost
+        );
+        
+        println!("\n{}", "Note: This shows what will be sent with your NEXT message.".bright_black());
+        println!("{}", "Your next user message will be added on top of this context.".bright_black());
+        println!();
+        
+        Ok(())
     }
 
     pub fn save_context(&self) -> Result<()> {
